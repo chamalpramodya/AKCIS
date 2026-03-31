@@ -5,7 +5,7 @@ const uid = () => `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 const now = () => new Date().toLocaleString("en-US", { month: "short", day: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
 const slugify = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40);
 
-async function callClaude(messages, systemPrompt, maxTokens = 1000) {
+async function callClaude(messages, systemPrompt, maxTokens = 2000) {
   const res = await fetch("http://localhost:3001/api/claude", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -54,6 +54,7 @@ const Icon = ({ name, size = 18, cls = "" }) => {
     eye: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"/>,
     back: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 19l-7-7m0 0l7-7m-7 7h18"/>,
     logo: <><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z"/></>,
+    trash: <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/>,
   };
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" className={cls}>
@@ -94,13 +95,30 @@ function CaseManager({ cases, setCases }) {
   const [selected, setSelected] = useState(null);
   const [updateInput, setUpdateInput] = useState("");
   const [updating, setUpdating] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const textRef = useRef(null);
+
+  const deleteCase = async (c, e) => {
+    if (e) e.stopPropagation();
+    if (!window.confirm(`Delete ${c.id}? This cannot be undone.`)) return;
+    setDeleting(true);
+    try {
+      const res = await fetch(`http://localhost:3001/api/cases/${c.uid}`, { method: 'DELETE' });
+      if (!res.ok) throw new Error('delete failed');
+      setCases(prev => prev.filter(x => x.uid !== c.uid));
+      if (selected?.uid === c.uid) setSelected(null);
+    } catch {
+      alert('Delete failed. Try again.');
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   const processCase = async () => {
     if (!input.trim()) return;
     setLoading(true);
     try {
-      const sys = `You are an AI case management system for technical support engineers. Parse input and return ONLY valid JSON with this schema:
+      const sys = `/no_think You are an AI case management system for technical support engineers. Parse input and return ONLY valid JSON with this schema:
 {
   "isNew": boolean,
   "matchKeywords": ["keyword1", "keyword2"],
@@ -117,7 +135,7 @@ function CaseManager({ cases, setCases }) {
   "tags": ["tag1","tag2","tag3"],
   "status": "Open/In Progress/Resolved"
 }`;
-      const raw = await callClaude([{ role: "user", content: input }], sys, 900);
+      const raw = await callClaude([{ role: "user", content: input }], sys, 2000);
       const data = parseJSON(raw);
       if (!data) throw new Error("parse fail");
 
@@ -130,17 +148,20 @@ function CaseManager({ cases, setCases }) {
         ...data,
       };
       try {
-        await fetch("http://localhost:3001/api/cases", {
+        const res = await fetch("http://localhost:3001/api/cases", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(newCase)
         });
-        setCases(prev => [newCase, ...prev]);
+        if (!res.ok) throw new Error('save failed');
+        const savedCase = await res.json();
+        setCases(prev => [savedCase, ...prev]);
+        setSelected(savedCase);
       } catch (error) {
         alert("Failed to save case to database!");
+        return;
       }
       setInput("");
-      setSelected(newCase);
     } catch {
       alert("AI parsing failed. Try again.");
     } finally {
@@ -152,9 +173,9 @@ function CaseManager({ cases, setCases }) {
     if (!updateInput.trim() || !selected) return;
     setUpdating(true);
     try {
-      const sys = `You are updating an existing technical support case. Given the original case and new update text, return ONLY valid JSON with updated fields. Keep all original data but update relevant fields and add new observations/actions. Return same schema as original.`;
+      const sys = `/no_think You are updating an existing technical support case. Given the original case and new update text, return ONLY valid JSON with updated fields. Keep all original data but update relevant fields and add new observations/actions. Return same schema as original.`;
       const prompt = `Original Case: ${JSON.stringify(selected)}\n\nNew Update: ${updateInput}`;
-      const raw = await callClaude([{ role: "user", content: prompt }], sys, 900);
+      const raw = await callClaude([{ role: "user", content: prompt }], sys, 2000);
       const data = parseJSON(raw);
       if (!data) throw new Error("parse fail");
 
@@ -167,8 +188,15 @@ function CaseManager({ cases, setCases }) {
         updatedAt: now(),
         timeline: [...selected.timeline, { ts: now(), content: updateInput, action: "Updated" }],
       };
-      setCases(prev => prev.map(c => c.uid === selected.uid ? updated : c));
-      setSelected(updated);
+      const res = await fetch(`http://localhost:3001/api/cases/${selected.uid}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updated),
+      });
+      if (!res.ok) throw new Error('update failed');
+      const savedCase = await res.json();
+      setCases(prev => prev.map(c => c.uid === selected.uid ? savedCase : c));
+      setSelected(savedCase);
       setUpdateInput("");
     } catch {
       alert("Update failed. Try again.");
@@ -187,6 +215,9 @@ function CaseManager({ cases, setCases }) {
         <Badge label={selected.status} color={selected.status === "Resolved" ? "accent" : selected.status === "Critical" ? "red" : "yellow"} />
         <Badge label={selected.severity} color={selected.severity === "Critical" ? "red" : selected.severity === "High" ? "yellow" : "blue"} />
         <span style={{ marginLeft: "auto", color: "var(--text3)", fontSize: 12 }}>{selected.updatedAt}</span>
+        <button onClick={(e) => deleteCase(selected, e)} disabled={deleting} style={{ background: "rgba(255,80,80,0.12)", border: "1px solid rgba(255,80,80,0.3)", borderRadius: 8, padding: "6px 12px", color: "#ff5050", cursor: "pointer", display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}>
+          <Icon name="trash" size={14} /> Delete
+        </button>
       </div>
 
       <div style={{ background: "var(--surface1)", borderRadius: 12, padding: 20, border: "1px solid var(--border)" }}>
@@ -302,7 +333,14 @@ function CaseManager({ cases, setCases }) {
                 <Badge label={c.status} color={c.status === "Resolved" ? "accent" : "yellow"} />
                 <Badge label={c.severity} color={c.severity === "Critical" ? "red" : c.severity === "High" ? "yellow" : "blue"} />
               </div>
-              <span style={{ fontSize: 11, color: "var(--text3)" }}>{c.updatedAt}</span>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span style={{ fontSize: 11, color: "var(--text3)" }}>{c.updatedAt}</span>
+                <button onClick={(e) => deleteCase(c, e)} style={{ background: "transparent", border: "none", color: "var(--text3)", cursor: "pointer", padding: 4, borderRadius: 6, display: "flex", alignItems: "center" }}
+                  onMouseEnter={e => e.currentTarget.style.color = "#ff5050"}
+                  onMouseLeave={e => e.currentTarget.style.color = "var(--text3)"} title="Delete case">
+                  <Icon name="trash" size={14} />
+                </button>
+              </div>
             </div>
             <div style={{ fontWeight: 600, color: "var(--text1)", fontSize: 14, marginBottom: 6 }}>{c.issue}</div>
             <div style={{ fontSize: 12, color: "var(--text2)", marginBottom: 8 }}>
@@ -322,15 +360,29 @@ function CaseManager({ cases, setCases }) {
 function NoteTaker({ notes, setNotes, folders, setFolders }) {
   const [title, setTitle] = useState("");
   const [content, setContent] = useState("");
+  const [manualFolder, setManualFolder] = useState("");
   const [loading, setLoading] = useState(false);
   const [activeFolder, setActiveFolder] = useState("All");
   const [selected, setSelected] = useState(null);
+
+  const deleteNote = async (n, e) => {
+    if (e) e.stopPropagation();
+    if (!window.confirm(`Delete "${n.title}"? This cannot be undone.`)) return;
+    try {
+      const res = await fetch(`http://localhost:3001/api/notes/${n.uid}`, { method: 'DELETE' });
+      if (!res.ok) throw new Error('delete failed');
+      setNotes(prev => prev.filter(x => x.uid !== n.uid));
+      if (selected?.uid === n.uid) setSelected(null);
+    } catch {
+      alert('Delete failed. Try again.');
+    }
+  };
 
   const processNote = async () => {
     if (!title.trim() || !content.trim()) return;
     setLoading(true);
     try {
-      const sys = `You are an AI knowledge organizer. Parse a note and return ONLY valid JSON:
+      const sys = `/no_think You are an AI knowledge organizer. Parse a note and return ONLY valid JSON:
 {
   "folder": "best matching folder from: ${folders.join(", ")} — or create a new folder name",
   "isNewFolder": boolean,
@@ -341,12 +393,13 @@ function NoteTaker({ notes, setNotes, folders, setFolders }) {
   "codeLanguage": "language or null",
   "relatedTopics": ["topic1", "topic2"]
 }`;
-      const raw = await callClaude([{ role: "user", content: `Title: ${title}\n\n${content}` }], sys, 600);
+      const raw = await callClaude([{ role: "user", content: `Title: ${title}\n\n${content}` }], sys, 1500);
       const data = parseJSON(raw);
       if (!data) throw new Error("parse");
 
-      if (data.isNewFolder && !folders.includes(data.folder)) {
-        setFolders(prev => [...prev, data.folder]);
+      const assignedFolder = manualFolder || data.folder || "General";
+      if (!folders.includes(assignedFolder)) {
+        setFolders(prev => [...prev, assignedFolder]);
       }
 
       const note = {
@@ -354,7 +407,7 @@ function NoteTaker({ notes, setNotes, folders, setFolders }) {
         title,
         content,
         createdAt: now(),
-        folder: data.folder || "General",
+        folder: assignedFolder,
         summary: data.summary,
         tags: data.tags || [],
         keywords: data.keywords || [],
@@ -362,22 +415,23 @@ function NoteTaker({ notes, setNotes, folders, setFolders }) {
         codeLanguage: data.codeLanguage,
         relatedTopics: data.relatedTopics || [],
       };
-      // Send the new note to your Express/Prisma Database
       try {
-        await fetch("http://localhost:3001/api/notes", {
+        const res = await fetch("http://localhost:3001/api/notes", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(note)
         });
-        
-        // Update the UI after saving to the database
-        setNotes(prev => [note, ...prev]);
+        if (!res.ok) throw new Error('save failed');
+        const savedNote = await res.json();
+        setNotes(prev => [savedNote, ...prev]);
+        setSelected(savedNote);
       } catch (error) {
         alert("Failed to save to database!");
+        return;
       }
       setTitle("");
       setContent("");
-      setSelected(note);
+      setManualFolder("");
     } catch {
       alert("AI processing failed.");
     } finally {
@@ -396,6 +450,9 @@ function NoteTaker({ notes, setNotes, folders, setFolders }) {
         <span style={{ color: "var(--text3)", fontSize: 12 }}>{selected.folder}</span>
         <span style={{ color: "var(--text3)" }}>·</span>
         <span style={{ color: "var(--text3)", fontSize: 12 }}>{selected.createdAt}</span>
+        <button onClick={(e) => deleteNote(selected, e)} style={{ marginLeft: "auto", background: "rgba(255,80,80,0.12)", border: "1px solid rgba(255,80,80,0.3)", borderRadius: 8, padding: "6px 12px", color: "#ff5050", cursor: "pointer", display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}>
+          <Icon name="trash" size={14} /> Delete
+        </button>
       </div>
       <h2 style={{ margin: 0, fontSize: 22, color: "var(--text1)" }}>{selected.title}</h2>
       <div style={{ background: "var(--surface1)", borderRadius: 12, padding: 18, border: "1px solid var(--border)" }}>
@@ -434,8 +491,44 @@ function NoteTaker({ notes, setNotes, folders, setFolders }) {
           </div>
           <input value={title} onChange={e => setTitle(e.target.value)} placeholder="Note title…" style={{ width: "100%", background: "var(--surface2)", border: "1px solid var(--border)", borderRadius: 8, padding: "10px 14px", color: "var(--text1)", fontSize: 14, marginBottom: 10, boxSizing: "border-box", fontFamily: "inherit" }} />
           <textarea value={content} onChange={e => setContent(e.target.value)} placeholder="Write knowledge, steps, code snippets, solutions…" rows={5} style={{ width: "100%", background: "var(--surface2)", border: "1px solid var(--border)", borderRadius: 10, padding: "12px 14px", color: "var(--text1)", fontSize: 14, resize: "none", fontFamily: "inherit", boxSizing: "border-box" }} />
-          <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 10 }}>
-            <button onClick={processNote} disabled={loading || !title.trim() || !content.trim()} style={{ background: loading ? "var(--surface2)" : "var(--accent)", border: "none", borderRadius: 8, padding: "10px 22px", cursor: loading ? "not-allowed" : "pointer", color: loading ? "var(--text3)" : "#000", fontWeight: 700, fontSize: 14, display: "flex", alignItems: "center", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "flex-end", gap: 10, marginTop: 10 }}>
+            <div style={{ flex: 1 }}>
+              <label style={{ fontSize: 11, color: "var(--text3)", textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: 4, display: "block" }}>Folder (optional — AI will suggest if blank)</label>
+              {manualFolder === "__new__" ? (
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    autoFocus
+                    placeholder="New folder name…"
+                    onKeyDown={e => {
+                      if (e.key === "Enter" && e.target.value.trim()) {
+                        const name = e.target.value.trim();
+                        if (!folders.includes(name)) setFolders(prev => [...prev, name]);
+                        setManualFolder(name);
+                      }
+                      if (e.key === "Escape") setManualFolder("");
+                    }}
+                    onBlur={e => {
+                      const name = e.target.value.trim();
+                      if (name) {
+                        if (!folders.includes(name)) setFolders(prev => [...prev, name]);
+                        setManualFolder(name);
+                      } else {
+                        setManualFolder("");
+                      }
+                    }}
+                    style={{ flex: 1, background: "var(--surface2)", border: "1px solid var(--accent)", borderRadius: 8, padding: "8px 12px", color: "var(--text1)", fontSize: 13, fontFamily: "inherit" }}
+                  />
+                  <button onClick={() => setManualFolder("")} style={{ background: "var(--surface2)", border: "1px solid var(--border)", borderRadius: 8, padding: "8px 10px", color: "var(--text2)", cursor: "pointer", fontSize: 12 }}>Cancel</button>
+                </div>
+              ) : (
+                <select value={manualFolder} onChange={e => setManualFolder(e.target.value)} style={{ width: "100%", background: "var(--surface2)", border: "1px solid var(--border)", borderRadius: 8, padding: "8px 12px", color: manualFolder ? "var(--text1)" : "var(--text3)", fontSize: 13, fontFamily: "inherit" }}>
+                  <option value="">Let AI decide</option>
+                  {folders.map(f => <option key={f} value={f}>{f}</option>)}
+                  <option value="__new__">+ Create new folder…</option>
+                </select>
+              )}
+            </div>
+            <button onClick={processNote} disabled={loading || !title.trim() || !content.trim()} style={{ background: loading ? "var(--surface2)" : "var(--accent)", border: "none", borderRadius: 8, padding: "10px 22px", cursor: loading ? "not-allowed" : "pointer", color: loading ? "var(--text3)" : "#000", fontWeight: 700, fontSize: 14, display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
               <Icon name="spark" size={15} />
               {loading ? "Organizing…" : "Save & Organize"}
             </button>
@@ -454,7 +547,14 @@ function NoteTaker({ notes, setNotes, folders, setFolders }) {
               onMouseLeave={e => { e.currentTarget.style.borderColor = "var(--border)"; e.currentTarget.style.transform = "translateX(0)"; }}>
               <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
                 <span style={{ fontWeight: 600, color: "var(--text1)", fontSize: 14 }}>{n.title}</span>
-                <span style={{ fontSize: 11, color: "var(--text3)" }}>{n.createdAt}</span>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span style={{ fontSize: 11, color: "var(--text3)" }}>{n.createdAt}</span>
+                  <button onClick={(e) => deleteNote(n, e)} style={{ background: "transparent", border: "none", color: "var(--text3)", cursor: "pointer", padding: 4, borderRadius: 6, display: "flex", alignItems: "center" }}
+                    onMouseEnter={e => e.currentTarget.style.color = "#ff5050"}
+                    onMouseLeave={e => e.currentTarget.style.color = "var(--text3)"} title="Delete note">
+                    <Icon name="trash" size={14} />
+                  </button>
+                </div>
               </div>
               <div style={{ fontSize: 13, color: "var(--text2)", marginBottom: 8, lineHeight: 1.5 }}>{n.summary?.slice(0, 100)}…</div>
               <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
@@ -682,18 +782,20 @@ export default function AKCIS() {
   useEffect(() => {
     const fetchDatabase = async () => {
       try {
-        // Fetch Notes
         const notesRes = await fetch("http://localhost:3001/api/notes");
         if (notesRes.ok) {
           const dbNotes = await notesRes.json();
           setNotes(dbNotes);
+        } else {
+          console.error("Failed to load notes from database");
         }
-        
-        // Fetch Cases (Once you build this route in server.js)
+
         const casesRes = await fetch("http://localhost:3001/api/cases");
         if (casesRes.ok) {
           const dbCases = await casesRes.json();
           setCases(dbCases);
+        } else {
+          console.error("Failed to load cases from database");
         }
       } catch (error) {
         console.error("Database connection failed:", error);

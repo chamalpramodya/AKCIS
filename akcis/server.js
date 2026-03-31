@@ -2,6 +2,31 @@ import express from 'express'
 import cors from 'cors'
 import fetch from 'node-fetch'
 import 'dotenv/config'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { PrismaClient } from '@prisma/client'
+import { PrismaLibSql } from '@prisma/adapter-libsql'
+
+const __filename = fileURLToPath(import.meta.url)
+const __dirname = path.dirname(__filename)
+
+function resolveDatabaseUrl(rawUrl) {
+  if (!rawUrl) {
+    throw new Error('DATABASE_URL is not set')
+  }
+
+  if (rawUrl.startsWith('file:./')) {
+    const relativePath = rawUrl.slice('file:./'.length)
+    const absolutePath = path.resolve(__dirname, relativePath)
+    return pathToFileURL(absolutePath).toString()
+  }
+
+  return rawUrl
+}
+
+const databaseUrl = resolveDatabaseUrl(process.env.DATABASE_URL)
+const adapter = new PrismaLibSql({ url: databaseUrl })
+const prisma = new PrismaClient({ adapter })
 
 const app = express()
 app.use(cors())
@@ -50,34 +75,149 @@ app.post('/api/claude', async (req, res) => {
   res.json({ content: [{ type: 'text', text }] })
 })
 
-app.listen(3001, () => console.log('Proxy running on http://localhost:3001'))
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+const serializeCase = (body) => ({
+  id: body.uid,
+  caseId: body.id,
+  customer: body.customer || 'Unknown',
+  contact: body.contact || null,
+  method: body.method || null,
+  issue: body.issue || '',
+  severity: body.severity || 'Medium',
+  status: body.status || 'Open',
+  observations: JSON.stringify(body.observations || []),
+  actions: JSON.stringify(body.troubleshootingActions || []),
+  tacSupport: JSON.stringify(body.tacSupport || []),
+  resolution: body.resolution || null,
+  conclusion: body.conclusion || null,
+  tags: JSON.stringify(body.tags || []),
+  timeline: JSON.stringify(body.timeline || []),
+  matchKeywords: JSON.stringify(body.matchKeywords || []),
+})
 
-// --- NEW DATABASE ROUTES ---
+const deserializeCase = (c) => ({
+  uid: c.id,
+  id: c.caseId,
+  customer: c.customer,
+  contact: c.contact,
+  method: c.method,
+  issue: c.issue,
+  severity: c.severity,
+  status: c.status,
+  observations: JSON.parse(c.observations || '[]'),
+  troubleshootingActions: JSON.parse(c.actions || '[]'),
+  tacSupport: JSON.parse(c.tacSupport || '[]'),
+  resolution: c.resolution,
+  conclusion: c.conclusion,
+  tags: JSON.parse(c.tags || '[]'),
+  timeline: JSON.parse(c.timeline || '[]'),
+  matchKeywords: JSON.parse(c.matchKeywords || '[]'),
+  createdAt: new Date(c.createdAt).toLocaleString('en-US', { month: 'short', day: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }),
+  updatedAt: new Date(c.updatedAt).toLocaleString('en-US', { month: 'short', day: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }),
+})
 
-// 1. Save a new Note
-app.post('/api/notes', async (req, res) => {
+const serializeNote = (body) => ({
+  id: body.uid,
+  title: body.title,
+  content: body.content,
+  folder: body.folder || 'General',
+  summary: body.summary || null,
+  tags: JSON.stringify(body.tags || []),
+  keywords: JSON.stringify(body.keywords || []),
+  relatedTopics: JSON.stringify(body.relatedTopics || []),
+  hasCode: body.hasCode || false,
+  codeLanguage: body.codeLanguage || null,
+})
+
+const deserializeNote = (n) => ({
+  uid: n.id,
+  title: n.title,
+  content: n.content,
+  folder: n.folder,
+  summary: n.summary,
+  tags: JSON.parse(n.tags || '[]'),
+  keywords: JSON.parse(n.keywords || '[]'),
+  relatedTopics: JSON.parse(n.relatedTopics || '[]'),
+  hasCode: n.hasCode,
+  codeLanguage: n.codeLanguage,
+  createdAt: new Date(n.createdAt).toLocaleString('en-US', { month: 'short', day: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }),
+})
+
+// ─── Case Routes ──────────────────────────────────────────────────────────────
+app.get('/api/cases', async (req, res) => {
   try {
-    const newNote = await prisma.note.create({
-      data: req.body
-    })
-    res.json(newNote)
-  } catch (error) {
-    res.status(500).json({ error: "Failed to save note" })
+    const cases = await prisma.case.findMany({ orderBy: { createdAt: 'desc' } })
+    res.json(cases.map(deserializeCase))
+  } catch (e) {
+    console.error('Failed to fetch cases:', e)
+    res.status(500).json({ error: 'Failed to fetch cases' })
   }
 })
 
-// 2. Get all Notes
+app.post('/api/cases', async (req, res) => {
+  try {
+    const created = await prisma.case.create({ data: serializeCase(req.body) })
+    res.json(deserializeCase(created))
+  } catch (e) {
+    console.error('Failed to save case:', e)
+    res.status(500).json({ error: 'Failed to save case' })
+  }
+})
+
+app.put('/api/cases/:uid', async (req, res) => {
+  try {
+    const data = serializeCase(req.body)
+    const { id: _id, ...updateData } = data  // remove PK from update payload
+    const updated = await prisma.case.update({
+      where: { id: req.params.uid },
+      data: { ...updateData, updatedAt: new Date() },
+    })
+    res.json(deserializeCase(updated))
+  } catch (e) {
+    console.error('Failed to update case:', e)
+    res.status(500).json({ error: 'Failed to update case' })
+  }
+})
+
+app.delete('/api/cases/:uid', async (req, res) => {
+  try {
+    await prisma.case.delete({ where: { id: req.params.uid } })
+    res.json({ success: true })
+  } catch (e) {
+    console.error('Failed to delete case:', e)
+    res.status(500).json({ error: 'Failed to delete case' })
+  }
+})
+
+// ─── Note Routes ──────────────────────────────────────────────────────────────
 app.get('/api/notes', async (req, res) => {
   try {
-    const notes = await prisma.note.findMany({
-      orderBy: { createdAt: 'desc' }
-    })
-    res.json(notes)
-  } catch (error) {
-    res.status(500).json({ error: "Failed to fetch notes" })
+    const notes = await prisma.note.findMany({ orderBy: { createdAt: 'desc' } })
+    res.json(notes.map(deserializeNote))
+  } catch (e) {
+    console.error('Failed to fetch notes:', e)
+    res.status(500).json({ error: 'Failed to fetch notes' })
   }
 })
 
-// (You will do the same for /api/cases later)
+app.post('/api/notes', async (req, res) => {
+  try {
+    const created = await prisma.note.create({ data: serializeNote(req.body) })
+    res.json(deserializeNote(created))
+  } catch (e) {
+    console.error('Failed to save note:', e)
+    res.status(500).json({ error: 'Failed to save note' })
+  }
+})
 
-app.listen(3001, () => console.log('Proxy & DB running on http://localhost:3001'))
+app.delete('/api/notes/:uid', async (req, res) => {
+  try {
+    await prisma.note.delete({ where: { id: req.params.uid } })
+    res.json({ success: true })
+  } catch (e) {
+    console.error('Failed to delete note:', e)
+    res.status(500).json({ error: 'Failed to delete note' })
+  }
+})
+
+app.listen(3001, () => console.log(`Proxy & DB running on http://localhost:3001 using ${databaseUrl}`))
